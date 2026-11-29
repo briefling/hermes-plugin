@@ -272,6 +272,11 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     build_thread_read,
     build_space_metrics,
     introspect_result,
+    LOGS_READ_SCHEMA,
+    LOGS_ERRORS,
+    LOGS_TOOL_ENV,
+    build_logs_read,
+    logs_result,
     MEMORY_READ_SCHEMA,
     MEMORY_PROPOSE_SCHEMA,
     MEMORY_TAG_BATCH,
@@ -293,7 +298,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.118"
+VERSION = "0.3.119"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1369,7 +1374,7 @@ class BrieflingAdapter(BasePlatformAdapter):
             self._offer_update(frame.get("release"))
         elif kind == "release":  # pushed by the hub once per deploy: no wait for the next connection
             self._offer_update(frame.get("release"))
-        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "agentcard.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
+        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
                       "flow.switched", "preview.shared"):
             fut = self._waiting.pop(str(frame.get("client_id")), None)
             if fut and not fut.done():
@@ -2001,6 +2006,16 @@ class BrieflingAdapter(BasePlatformAdapter):
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
         return introspect_result(res)
+
+    async def logs_read(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """logs.read: the hub's log lines about this conversation's space (the hub checks turn, agent and space)."""
+        try:
+            res = await self._request({**frame, "thread": thread}, timeout=25)
+        except HubRefused as e:
+            return {"ok": False, "error": e.code, "detail": LOGS_ERRORS.get(e.code, e.code)}
+        except (ConnectionError, asyncio.TimeoutError):
+            return dict(HUB_UNREACHABLE)
+        return logs_result(res)
 
     async def memory_propose(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
         """memory.propose (frame from build_memory_propose): never a direct write, the space's gate decides (published,
@@ -3259,6 +3274,23 @@ thread_read_tool = _introspect_tool("thread_read", build_thread_read)
 space_metrics_tool = _introspect_tool("space_metrics", build_space_metrics)
 
 
+def logs_read_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: logs.read, waits for logs.result (registered only with BRIEFLING_LOGS_TOOL=1)."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("logs_read")
+    if err:
+        return tool_error(err)
+    frame, err = build_logs_read(args)
+    if err:
+        return _bad_args("logs_read", err)
+    return _on_adapter("logs_read", thread, lambda a: a.logs_read(thread, frame))
+
+
+def logs_tool_on() -> bool:
+    """The profile offers logs_read (`BRIEFLING_LOGS_TOOL=1` in its .env): other agents never even see it."""
+    return os.environ.get(LOGS_TOOL_ENV, "").strip() == "1"
+
+
 def radar_signal_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: radar.signal (Radar pass only; the hub checks the pass, the turn and the budget)."""
     from tools.registry import tool_error
@@ -3603,6 +3635,9 @@ def register(ctx) -> None:
                           description=FLOW_SWITCH_SCHEMA["description"], emoji="🔀")
         _register_tool(ctx, name="secret_totp", toolset="briefling", schema=vault.SECRET_TOTP_SCHEMA,
                           handler=vault.secret_totp_tool, description=vault.SECRET_TOTP_SCHEMA["description"], emoji="🔑")
+        if logs_tool_on():
+            _register_tool(ctx, name="logs_read", toolset="briefling", schema=LOGS_READ_SCHEMA, handler=logs_read_tool,
+                              description=LOGS_READ_SCHEMA["description"], emoji="🪵")
     if hasattr(ctx, "register_cli_command"):  # `hermes briefling join <code-or-link>`
         from . import join
         ctx.register_cli_command(name="briefling", help="briefling hub: join with an agent invitation",
