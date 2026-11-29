@@ -43,7 +43,6 @@ Lifecycle hooks map to the hub protocol (protocol/frames.ts in the briefling rep
   resumes the thread with a new message once the action is granted to it. A guest is never queued (busy). Refused
   ``not_allowed`` (``detail`` = the allowed agents) or ``no_go`` (turn woken by another agent's mention).
 - tool ``release_action`` -> ``action.release`` (``ack``): done with the action, the next parked thread gets it.
-  ``acquire_resource`` / ``release_resource`` stay as aliases of both (same frames).
 - tools ``space_threads`` / ``thread_read`` / ``space_metrics`` -> ``space.threads`` / ``thread.read`` / ``space.metrics``
   (``introspect.result``): read only, conversations of a space the agent serves (same gates as memory_search, hub side).
 - tools ``memory_search`` / ``memory_read`` -> ``memory.search`` / ``memory.read`` (``memory.result``): published
@@ -262,8 +261,6 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     clean_thread_tags,
     ACQUIRE_SCHEMA,
     RELEASE_SCHEMA,
-    ACQUIRE_ALIAS_SCHEMA,
-    RELEASE_ALIAS_SCHEMA,
     PUSHED_SCHEMA,
     MEMORY_SPACE_PARAM,
     MEMORY_SEARCH_SCHEMA,
@@ -296,7 +293,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.117"
+VERSION = "0.3.118"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1372,7 +1369,7 @@ class BrieflingAdapter(BasePlatformAdapter):
             self._offer_update(frame.get("release"))
         elif kind == "release":  # pushed by the hub once per deploy: no wait for the next connection
             self._offer_update(frame.get("release"))
-        elif kind in ("upload.ready", "ack", "applet.list", "resource.result", "action.result", "memory.result", "introspect.result", "agentcard.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
+        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "agentcard.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
                       "flow.switched", "preview.shared"):
             fut = self._waiting.pop(str(frame.get("client_id")), None)
             if fut and not fut.done():
@@ -2818,7 +2815,7 @@ _ACQUIRE, _RELEASE = build_action("action.acquire"), build_action("action.releas
 
 
 def acquire_action_tool(args: Dict[str, Any], **_: Any) -> str:
-    """Tool handler: action.acquire, waits for action.result (also the old acquire_resource)."""
+    """Tool handler: action.acquire, waits for action.result."""
     from tools.registry import tool_error
     thread, err = _session_thread("acquire_action")
     if err:
@@ -2830,7 +2827,7 @@ def acquire_action_tool(args: Dict[str, Any], **_: Any) -> str:
 
 
 def release_action_tool(args: Dict[str, Any], **_: Any) -> str:
-    """Tool handler: action.release, waits for the ack (also the old release_resource)."""
+    """Tool handler: action.release, waits for the ack."""
     from tools.registry import tool_error
     thread, err = _session_thread("release_action")
     if err:
@@ -3543,10 +3540,6 @@ def register(ctx) -> None:
                           description=ACQUIRE_SCHEMA["description"], emoji="🔒")
         _register_tool(ctx, name="release_action", toolset="briefling", schema=RELEASE_SCHEMA, handler=release_action_tool,
                           description=RELEASE_SCHEMA["description"], emoji="🔓")
-        _register_tool(ctx, name="acquire_resource", toolset="briefling", schema=ACQUIRE_ALIAS_SCHEMA, handler=acquire_action_tool,
-                          description=ACQUIRE_ALIAS_SCHEMA["description"], emoji="🔒")
-        _register_tool(ctx, name="release_resource", toolset="briefling", schema=RELEASE_ALIAS_SCHEMA, handler=release_action_tool,
-                          description=RELEASE_ALIAS_SCHEMA["description"], emoji="🔓")
         _register_tool(ctx, name="pushed_commits", toolset="briefling", schema=PUSHED_SCHEMA, handler=pushed_commits_tool,
                           description=PUSHED_SCHEMA["description"], emoji="🚦")
         _register_tool(ctx, name="preview_share", toolset="briefling", schema=PREVIEW_SHARE_SCHEMA, handler=preview_share_tool,
