@@ -1,7 +1,7 @@
 name: briefling
 label: briefling
 kind: platform
-version: 0.3.121
+version: 0.3.122
 author: opcode
 description: >
   briefling gateway adapter: one outbound WebSocket to the briefling hub (AWS).
