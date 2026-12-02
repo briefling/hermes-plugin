@@ -298,7 +298,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.119"
+VERSION = "0.3.120"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1428,7 +1428,8 @@ class BrieflingAdapter(BasePlatformAdapter):
                                 vault.hint(thread) + edit_hint(msg) + reply_hint(msg) + voice_hint(kept, vmode) + (VOICE_ASK_HINT if msg.get("voiceAsk") is True
                                  else VOICE_TALK_HINT if self._previews.share_of(thread, pv.VOICE) else "") + text
                                 + (f"\n\n{pasted}" if pasted else ""),
-                                mounted=self._mounted(str(frame.get("space") or "")))
+                                mounted=self._mounted(str(frame.get("space") or "")),
+                                author_name=str(frame.get("author_name") or ""), author_id=str(author.get("id") or ""))
         source = self.build_source(
             chat_id=thread, chat_name=self._titles[thread], chat_type="dm",
             user_id=str(author.get("id") or ""), user_name=str(frame.get("author_name") or author.get("id") or ""), message_id=msg_id)
