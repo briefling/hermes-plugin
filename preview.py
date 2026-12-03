@@ -476,6 +476,11 @@ class Previews:
         if port is VOICE:
             self.shares[(thread, port)]["voice_file"] = voice_file
 
+    def forget_line(self, thread: Any, msg: Any) -> Optional[Dict[str, Any]]:
+        """A lead stopped the line ``msg`` of ``thread`` (hub ``preview.stop``): forget its share, kill its open peers."""
+        key = next((k for k, s in list(self.shares.items()) if k[0] == thread and s.get("msg") == msg), None)
+        return self.forget(*key) if key and isinstance(msg, str) else None
+
     def forget(self, thread: str, port: Any) -> Optional[Dict[str, Any]]:
         share = self.shares.pop((thread, port), None)
         if share:

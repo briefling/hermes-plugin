@@ -66,8 +66,9 @@ Lifecycle hooks map to the hub protocol (protocol/frames.ts in the briefling rep
   shares 127.0.0.1:<port> of its terminal with the thread's leads (probe first, in that terminal); hub
   ``preview.offer`` starts one peer (preview_peer.py, headless Chromium) INSIDE the agent's terminal environment,
   whose stdout lines become ``preview.answer`` / ``preview.candidate`` / ``preview.failed``; ``preview.close`` kills it
-  (preview.py). A screen share (``device``) runs screen_peer.py; a voice channel (``voice`` = the url-file path of
-  the local voice daemon) runs voice_peer.py, which relays the lead's microphone and the daemon's transcripts and
+  (preview.py); hub ``preview.stop {thread, msg}`` (a lead stopped the line) forgets the share and kills its peers.
+  A screen share (``device``) runs screen_peer.py; a voice channel (``voice`` = the url-file path of the local voice
+  daemon) runs voice_peer.py, which relays the lead's microphone and the daemon's transcripts and
   speech; the path stays in the plugin's memory and on the peer's stdin, never in a frame.
 - hub ``secret.deliver`` -> ``secret.received``: a secret a trusted human handed to the agent, end-to-end encrypted
   for the in-memory key reported at subscribe (``plugin.secret_key``); stored outside the conversation (vault.py),
@@ -298,7 +299,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.123"
+VERSION = "0.3.124"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1355,6 +1356,8 @@ class BrieflingAdapter(BasePlatformAdapter):
             await self._previews.offer(frame)
         elif kind == "preview.close":
             self._previews.close(frame.get("session"))
+        elif kind == "preview.stop":  # a lead stopped the line from its banner: the share goes, its peers stop
+            self._previews.forget_line(frame.get("thread"), frame.get("msg"))
         elif kind == "allowed":
             self._on_allowed(frame.get("space"), frame.get("users"))
             if isinstance(frame.get("space"), str) and "approvals" in frame:
