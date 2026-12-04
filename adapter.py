@@ -139,6 +139,7 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     build_pushed_commits, build_memory_search, build_memory_read, build_memory_propose,
     BOARD_REF, BOARD_STATUS_SCHEMA, BOARD_COMMENT_SCHEMA, BOARD_MOVE_SCHEMA, BOARD_SET_SCHEMA, BOARD_LABEL_SCHEMA,
     FLOW_SWITCH_SCHEMA, FLOW_PREAMBLE, SCHEMA_NOTE, schema_hint, with_schema,
+    PASS_TOOL, PASS_KINDS, pass_submit_schema, pass_args, pass_schema,
     reply_hint, SHOW_HINT,
     PREVIEW_SHARE_SCHEMA, PREVIEW_STOP_SCHEMA, VOICE_OPEN_SCHEMA, PREVIEW_SHARED, PREVIEW_ERRORS_TEXT,
     MAX_BRIEF,
@@ -299,7 +300,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.124"
+VERSION = "0.3.125"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -3367,6 +3368,33 @@ def radar_profile_tool(args: Dict[str, Any], **_: Any) -> str:
     return _on_adapter("radar_profile", thread, lambda a: a.radar_profile(thread, frame))
 
 
+_PASS_HANDLERS = {
+    "radar_signal": (RADAR_SIGNAL_SCHEMA, radar_signal_tool), "radar_clear": (RADAR_CLEAR_SCHEMA, radar_clear_tool),
+    "radar_profile": (RADAR_PROFILE_SCHEMA, radar_profile_tool), "memory_review": (MEMORY_REVIEW_SCHEMA, memory_review_tool),
+    "memory_compact": (MEMORY_COMPACT_SCHEMA, memory_compact_tool), "memory_tag": (MEMORY_TAG_SCHEMA, memory_tag_tool),
+    "memory_tag_merge": (MEMORY_TAG_MERGE_SCHEMA, memory_tag_merge_tool),
+    "memory_tag_threads": (MEMORY_TAG_THREADS_SCHEMA, memory_tag_threads_tool),
+    "exchange_read": (EXCHANGE_READ_SCHEMA, exchange_read_tool), "exchange_summary": (EXCHANGE_SUMMARY_SCHEMA, exchange_summary_tool),
+    "topic_title": (TOPIC_TITLE_SCHEMA, topic_title_tool),
+}
+assert tuple(_PASS_HANDLERS) == PASS_KINDS
+PASS_SCHEMAS = [s for s, _ in _PASS_HANDLERS.values()]
+PASS_SUBMIT_SCHEMA = pass_submit_schema(PASS_SCHEMAS)
+# A kind's argument refusal (its handler's _bad_args / _on_adapter) carries {kind, data}: the kind is no tool any more.
+_TOOL_SCHEMAS.update({s["name"]: pass_schema(s) for s in PASS_SCHEMAS})
+
+
+def pass_submit_tool(args: Dict[str, Any], **kw: Any) -> str:
+    """Tool handler: pass_submit {kind, data} runs the kind's own handler on `data` (same checks, same frame); its
+    argument refusals carry {kind, data} with the kind's parameters (_TOOL_SCHEMAS[kind], set by register)."""
+    from tools.registry import tool_error
+    kind, data, err = pass_args(args, PASS_KINDS)
+    if err:
+        hint = schema_hint(_TOOL_SCHEMAS.get(PASS_TOOL)) if kind is None else schema_hint(_TOOL_SCHEMAS.get(kind))
+        return tool_error(err, **({"schema": hint, "note": SCHEMA_NOTE} if hint is not None else {}))
+    return _PASS_HANDLERS[kind][1](data, **kw)
+
+
 def radar_profile_edit_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: radar.edit (a lead asked it in this turn; the hub checks the lead, the agent and the turn)."""
     from tools.registry import tool_error
@@ -3569,8 +3597,6 @@ def register(ctx) -> None:
                           description=ABOUT_SCHEMA["description"], emoji="📝")
         _register_tool(ctx, name="propose_action", toolset="briefling", schema=PROPOSE_ACTION_SCHEMA, handler=propose_action_tool,
                           description=PROPOSE_ACTION_SCHEMA["description"], emoji="➕")
-        _register_tool(ctx, name="topic_title", toolset="briefling", schema=TOPIC_TITLE_SCHEMA, handler=topic_title_tool,
-                          description=TOPIC_TITLE_SCHEMA["description"], emoji="🏷️")
         _register_tool(ctx, name="turn_outcome", toolset="briefling", schema=OUTCOME_SCHEMA, handler=turn_outcome_tool,
                           description=OUTCOME_SCHEMA["description"], emoji="✅")
         _register_tool(ctx, name="acquire_action", toolset="briefling", schema=ACQUIRE_SCHEMA, handler=acquire_action_tool,
@@ -3601,36 +3627,19 @@ def register(ctx) -> None:
                               description=schema["description"], emoji="📄")
         _register_tool(ctx, name="mail_import", toolset="briefling", schema=MAIL_IMPORT_SCHEMA, handler=mail_import_tool,
                           description=MAIL_IMPORT_SCHEMA["description"], emoji="✉️")
-        _register_tool(ctx, name="exchange_read", toolset="briefling", schema=EXCHANGE_READ_SCHEMA, handler=exchange_read_tool,
-                          description=EXCHANGE_READ_SCHEMA["description"], emoji="📨")
-        _register_tool(ctx, name="exchange_summary", toolset="briefling", schema=EXCHANGE_SUMMARY_SCHEMA, handler=exchange_summary_tool,
-                          description=EXCHANGE_SUMMARY_SCHEMA["description"], emoji="🧾")
         _register_tool(ctx, name="applet_propose", toolset="briefling", schema=APPLET_PROPOSE_SCHEMA, handler=applet_propose_tool,
                           description=APPLET_PROPOSE_SCHEMA["description"], emoji="🧩")
         _register_tool(ctx, name="reminder_propose", toolset="briefling", schema=REMINDER_PROPOSE_SCHEMA, handler=reminder_propose_tool,
                           description=REMINDER_PROPOSE_SCHEMA["description"], emoji="⏰")
         _register_tool(ctx, name="applet_list", toolset="briefling", schema=APPLET_LIST_SCHEMA, handler=applet_list_tool,
                           description=APPLET_LIST_SCHEMA["description"], emoji="🧩")
-        _register_tool(ctx, name="radar_signal", toolset="briefling", schema=RADAR_SIGNAL_SCHEMA, handler=radar_signal_tool,
-                          description=RADAR_SIGNAL_SCHEMA["description"], emoji="📡")
-        _register_tool(ctx, name="radar_clear", toolset="briefling", schema=RADAR_CLEAR_SCHEMA, handler=radar_clear_tool,
-                          description=RADAR_CLEAR_SCHEMA["description"], emoji="📡")
-        _register_tool(ctx, name="radar_profile", toolset="briefling", schema=RADAR_PROFILE_SCHEMA, handler=radar_profile_tool,
-                          description=RADAR_PROFILE_SCHEMA["description"], emoji="🧭")
+        # Hub passes: one tool for the 11 results (tooldefs.PASS_KINDS).
+        _register_tool(ctx, name=PASS_TOOL, toolset="briefling", schema=PASS_SUBMIT_SCHEMA, handler=pass_submit_tool,
+                          description=PASS_SUBMIT_SCHEMA["description"], emoji="📥")
         _register_tool(ctx, name="radar_profile_edit", toolset="briefling", schema=RADAR_PROFILE_EDIT_SCHEMA, handler=radar_profile_edit_tool,
                           description=RADAR_PROFILE_EDIT_SCHEMA["description"], emoji="🧭")
         _register_tool(ctx, name="memory_propose", toolset="briefling", schema=MEMORY_PROPOSE_SCHEMA, handler=memory_propose_tool,
                           description=MEMORY_PROPOSE_SCHEMA["description"], emoji="🧠")
-        _register_tool(ctx, name="memory_review", toolset="briefling", schema=MEMORY_REVIEW_SCHEMA, handler=memory_review_tool,
-                          description=MEMORY_REVIEW_SCHEMA["description"], emoji="🧠")
-        _register_tool(ctx, name="memory_compact", toolset="briefling", schema=MEMORY_COMPACT_SCHEMA, handler=memory_compact_tool,
-                          description=MEMORY_COMPACT_SCHEMA["description"], emoji="🧠")
-        _register_tool(ctx, name="memory_tag", toolset="briefling", schema=MEMORY_TAG_SCHEMA, handler=memory_tag_tool,
-                          description=MEMORY_TAG_SCHEMA["description"], emoji="🧠")
-        _register_tool(ctx, name="memory_tag_merge", toolset="briefling", schema=MEMORY_TAG_MERGE_SCHEMA, handler=memory_tag_merge_tool,
-                          description=MEMORY_TAG_MERGE_SCHEMA["description"], emoji="🧠")
-        _register_tool(ctx, name="memory_tag_threads", toolset="briefling", schema=MEMORY_TAG_THREADS_SCHEMA, handler=memory_tag_threads_tool,
-                          description=MEMORY_TAG_THREADS_SCHEMA["description"], emoji="🧠")
         for schema, handler in ((BOARD_STATUS_SCHEMA, board_status_tool), (BOARD_COMMENT_SCHEMA, board_comment_tool),
                                 (BOARD_MOVE_SCHEMA, board_move_tool), (BOARD_LABEL_SCHEMA, board_label_tool),
                                 (BOARD_SET_SCHEMA, board_set_tool)):
