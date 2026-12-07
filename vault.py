@@ -31,7 +31,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 INFO = "briefling-secret-v1"  # protocol/secret.ts SECRET_INFO
 OFFER_INFO = "briefling-secret-offer-v1"  # protocol/secret.ts SECRET_OFFER_INFO
 VALUE_MAX = 8192  # SECRET_VALUE_MAX
+FILE_MAX = 20480  # SECRET_FILE_MAX: a file offer (kind "file"), raw bytes
+FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")  # SECRET_FILE_RE: its download name
+OFFER_KINDS = ("password", "api_key", "private_key", "totp", "file")  # SECRET_OFFER_KINDS
 KINDS = ("password", "api_key", "private_key", "totp")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 EPK_RE = re.compile(r"^B[A-Za-z0-9_-]{86}$")      # SECRET_KEY_RE: uncompressed P-256 point
@@ -117,12 +120,12 @@ def derive_key(shared: bytes, epk_raw: bytes, own_pub_raw: bytes, info: str = IN
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + own_pub_raw, info=info.encode()).derive(shared)
 
 
-def offer_aad(space: str, thread: str, msg: str, agent: str, name: str, kind: str) -> bytes:
-    """protocol/secret.ts secretOfferAad: binds the sealed value to its line."""
-    return "\n".join([OFFER_INFO, space, thread, msg, agent, name, kind]).encode()
+def offer_aad(space: str, thread: str, msg: str, agent: str, name: str, kind: str, file: str = "") -> bytes:
+    """protocol/secret.ts secretOfferAad: binds the sealed value to its line (and a file's download name)."""
+    return "\n".join([OFFER_INFO, space, thread, msg, agent, name, kind] + ([file] if kind == "file" else [])).encode()
 
 
-def seal(priv, epk: str, aad_bytes: bytes, value: str) -> Tuple[str, str]:
+def seal(priv, epk: str, aad_bytes: bytes, value: Union[str, bytes]) -> Tuple[str, str]:
     """(iv, ct) of ``value`` for the browser's ephemeral key ``epk``: ECDH + HKDF (OFFER_INFO) + AES-256-GCM."""
     try:
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -131,7 +134,7 @@ def seal(priv, epk: str, aad_bytes: bytes, value: str) -> Tuple[str, str]:
         shared = priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), epk_raw))
         key = derive_key(shared, epk_raw, public_raw(priv), OFFER_INFO)
         iv = os.urandom(12)
-        return b64u(iv), b64u(AESGCM(key).encrypt(iv, value.encode("utf-8"), aad_bytes))
+        return b64u(iv), b64u(AESGCM(key).encrypt(iv, value if isinstance(value, bytes) else value.encode("utf-8"), aad_bytes))
     except Exception as e:  # bad point: one code, nothing that could echo data
         raise SecretError("seal") from e
 
@@ -277,7 +280,7 @@ def _candidates() -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     with _lock:
         entries = [(n, e["value"]) for t in _registry.values() for n, e in t.items()]
-        entries += [(e["name"], e["value"]) for e in _offers.values()]
+        entries += [(e["name"], e["value"]) for e in _offers.values() if isinstance(e["value"], str)]  # a file: bytes, not masked
     for name, value in entries:
         whole = value.strip()
         forms = {whole}
@@ -325,9 +328,15 @@ def transform_tool_result(tool_name: Any = None, args: Any = None, result: Any =
 
 # -- offered to a human (tool secret_offer) ----------------------------------
 
-def offer_value(raw: bytes, kind: str) -> str:
+def offer_value(raw: bytes, kind: str) -> Union[str, bytes]:
     """The value of a file to offer: UTF-8, not empty, VALUE_MAX bytes at most; the trailing line break of a one-line
-    value dropped (``echo x > f`` adds one), a private key kept as is."""
+    value dropped (``echo x > f`` adds one), a private key kept as is. Kind ``file``: the bytes as they are, FILE_MAX."""
+    if kind == "file":
+        if not raw:
+            raise SecretError("empty")
+        if len(raw) > FILE_MAX:
+            raise SecretError("too_long")
+        return raw
     if not raw.strip():
         raise SecretError("empty")
     if len(raw) > VALUE_MAX:
@@ -339,7 +348,7 @@ def offer_value(raw: bytes, kind: str) -> str:
     return value if kind == "private_key" else value.rstrip("\r\n")
 
 
-def read_agent_file(path: str, task_id: Any = None) -> bytes:
+def read_agent_file(path: str, task_id: Any = None, max_bytes: int = VALUE_MAX) -> bytes:
     """Bytes of a file of the agent's terminal (its container, SSH host…) through Hermes' file backend, as its own
     read_file would see it, but straight to this process: never in a tool result. The local backend reads it here."""
     try:
@@ -350,10 +359,10 @@ def read_agent_file(path: str, task_id: Any = None) -> bytes:
     if ops is None:
         try:
             with open(os.path.expanduser(path), "rb") as f:
-                return f.read(VALUE_MAX + 1)
+                return f.read(max_bytes + 1)
         except OSError as e:
             raise SecretError("unreadable") from e
-    r = ops.read_file_bytes(path, max_bytes=VALUE_MAX)
+    r = ops.read_file_bytes(path, max_bytes=max_bytes)
     if getattr(r, "error", None):
         raise SecretError("too_long" if "too large" in str(r.error).lower() else "unreadable")
     try:
@@ -362,14 +371,15 @@ def read_agent_file(path: str, task_id: Any = None) -> bytes:
         raise SecretError("unreadable") from e
 
 
-def offer_keep(msg: str, thread: str, name: str, kind: str, value: str, to: str, now: Optional[float] = None) -> None:
+def offer_keep(msg: str, thread: str, name: str, kind: str, value: Union[str, bytes], to: str, now: Optional[float] = None,
+               file: str = "") -> None:
     with _lock:
-        _offers[msg] = {"thread": thread, "name": name, "kind": kind, "value": value, "to": to,
+        _offers[msg] = {"thread": thread, "name": name, "kind": kind, "value": value, "to": to, "file": file,
                         "at": time.time() if now is None else now}
 
 
-def offer_take(msg: str, thread: str, frm: str, name: str, kind: str) -> str:
-    """The offered value, forgotten as it is handed out (one reveal). SecretError 'gone' (unknown, expired, another
+def offer_take(msg: str, thread: str, frm: str, name: str, kind: str) -> Tuple[Union[str, bytes], str]:
+    """(value, file name) of the offer, forgotten as it is handed out (one reveal). SecretError 'gone' (unknown, expired, another
     line) or 'not_allowed' (not the human it was offered to: the value stays for them)."""
     expire()
     with _lock:
@@ -379,7 +389,7 @@ def offer_take(msg: str, thread: str, frm: str, name: str, kind: str) -> str:
         if e["to"] != frm:
             raise SecretError("not_allowed")
         del _offers[msg]
-        return e["value"]
+        return e["value"], e.get("file") or ""
 
 
 SECRET_OFFER_SCHEMA = {
@@ -388,14 +398,15 @@ SECRET_OFFER_SCHEMA = {
         "Hand a credential to a human, outside the conversation. Write the value to a file of your "
         "terminal first (never print it), then call this with that file: the plugin reads it directly, so the value never "
         "goes through you, and posts a line with a Reveal button only that human sees. One reveal, then it is forgotten; "
-        "kept 24 h at most. Delete the file afterwards if it was only for this."
+        "kept 24 h at most. Delete the file afterwards if it was only for this. Kind file hands the file itself (a keystore "
+        "like .jks or .p12, a kubeconfig…), downloaded under its own name."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "name": {"type": "string", "description": "Name shown to the human, letters, digits and _ (e.g. DB_PASSWORD)."},
-            "kind": {"type": "string", "enum": list(KINDS), "description": "What it is."},
-            "file": {"type": "string", "description": "Path of the file holding the value, in your terminal (8 KB max)."},
+            "kind": {"type": "string", "enum": list(OFFER_KINDS), "description": "What it is; file = the whole file, binary or not (20 KB max)."},
+            "file": {"type": "string", "description": "Path of the file holding the value, in your terminal (8 KB max; kind file: 20 KB, its name is the download name)."},
             "to": {"type": "string", "description": "The trusted member who may reveal it, by name. Default: the person whose message started this turn."},
         },
         "required": ["name", "kind", "file"],
@@ -403,7 +414,7 @@ SECRET_OFFER_SCHEMA = {
 }
 
 OFFER_ERRORS = {
-    "empty": "the file is empty.", "too_long": "the file is over 8 KB.", "not_text": "the file is not UTF-8 text.",
+    "empty": "the file is empty.", "too_long": "the file is too large (8 KB max, 20 KB for kind file).", "not_text": "the file is not UTF-8 text.",
     "unreadable": "the file cannot be read in your terminal (path, permissions).",
 }
 
@@ -421,17 +432,24 @@ def secret_offer_tool(args: Dict[str, Any], task_id: Any = None, **_: Any) -> st
     to = str(a.get("to") or "").strip() or get_session_env("HERMES_SESSION_USER_ID", "")
     if not NAME_RE.match(name):
         return _bad_args("secret_offer", "name: letters, digits and _, starting with a letter (64 max).")
-    if kind not in KINDS:
-        return _bad_args("secret_offer", f"kind: one of {', '.join(KINDS)}.")
+    if kind not in OFFER_KINDS:
+        return _bad_args("secret_offer", f"kind: one of {', '.join(OFFER_KINDS)}.")
     if not path or len(path) > 1024 or "\x00" in path:
         return _bad_args("secret_offer", "file: the path of the file holding the value.")
     if not to:
         return _bad_args("secret_offer", "to: name the member who may reveal it (no person started this turn).")
+    file = download_name(path) if kind == "file" else ""
     try:
-        value = offer_value(read_agent_file(path, task_id), kind)
+        value = offer_value(read_agent_file(path, task_id, FILE_MAX if kind == "file" else VALUE_MAX), kind)
     except SecretError as e:
         return tool_error(f"secret_offer: {OFFER_ERRORS.get(e.code, e.code)}")
-    return _on_adapter("secret_offer", thread, lambda ad: ad.offer_secret(thread, name, kind, to, value))
+    return _on_adapter("secret_offer", thread, lambda ad: ad.offer_secret(thread, name, kind, to, value, file))
+
+
+def download_name(path: str) -> str:
+    """The file's own name made safe for a download (FILE_RE): other characters become _, no leading dot."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(path.rstrip("/"))).lstrip("._-")[:100]
+    return base if FILE_RE.match(base) else "secret.bin"
 
 
 # -- TOTP (RFC 6238) -------------------------------------------------------

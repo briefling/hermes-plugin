@@ -303,7 +303,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.127"
+VERSION = "0.3.128"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1486,20 +1486,20 @@ class BrieflingAdapter(BasePlatformAdapter):
             logger.warning("[%s] secret %s refused: %s", self.name, sid, type(e).__name__)
         await self._send_frame({"type": "secret.received", "thread": thread, "id": sid, "ok": ok})
 
-    async def offer_secret(self, thread: str, name: str, kind: str, to: str, value: str) -> Dict[str, Any]:
+    async def offer_secret(self, thread: str, name: str, kind: str, to: str, value: Any, file: str = "") -> Dict[str, Any]:
         """Tool ``secret_offer``: the hub posts the line for `to`; the value stays here (vault) until revealed."""
         if self._secret_key is None:
             return {"ok": False, "error": "off", "detail": "secrets are off on this gateway (Python package cryptography missing)."}
         try:
             ack = await self._request({"type": "secretoffer.offer", "thread": thread, "name": name, "kind": kind, "to": to,
-                                       "key": vault.public_key(self._secret_key)})
+                                       "key": vault.public_key(self._secret_key), **({"file": file} if kind == "file" else {})})
         except HubRefused as e:
             detail = {"bad_to": e.detail or "to: a trusted member of the space.", "no_turn": "only during your turn.",
                       "stale_key": "the gateway reconnected meanwhile: try again."}.get(e.code, e.code)
             return {"ok": False, "error": e.code, "detail": detail}
         except (ConnectionError, asyncio.TimeoutError):
             return {"ok": False, "error": "hub_unreachable", "detail": "briefling hub not reachable, try again later."}
-        vault.offer_keep(str(ack.get("msg_id")), thread, name, kind, value, str(ack.get("to") or ""))
+        vault.offer_keep(str(ack.get("msg_id")), thread, name, kind, value, str(ack.get("to") or ""), file=file)
         logger.info("[%s] secret %s (%s) offered in thread %s", self.name, name, kind, thread)
         who = ack.get("to_name") or "them"
         return {"ok": True, "line": ack.get("msg_id"), "detail": f"Offered to {who}: a Reveal button only they see, one reveal, "
@@ -1520,8 +1520,8 @@ class BrieflingAdapter(BasePlatformAdapter):
                 raise vault.SecretError("gone")
             if not self.allows(f["from"], f["space"]):  # second gate, independent from the hub's
                 raise vault.SecretError("not_allowed")
-            value = vault.offer_take(f["id"], f["thread"], f["from"], f["name"], f["kind"])
-            iv, ct = vault.seal(self._secret_key, f["epk"], vault.offer_aad(f["space"], f["thread"], f["id"], f["agent"], f["name"], f["kind"]), value)
+            value, file = vault.offer_take(f["id"], f["thread"], f["from"], f["name"], f["kind"])
+            iv, ct = vault.seal(self._secret_key, f["epk"], vault.offer_aad(f["space"], f["thread"], f["id"], f["agent"], f["name"], f["kind"], file), value)
             out.update(ok=True, key=vault.public_key(self._secret_key), iv=iv, ct=ct)
             logger.info("[%s] secret %s revealed in thread %s", self.name, f["name"], f["thread"])
         except vault.SecretError as e:
