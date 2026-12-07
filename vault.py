@@ -10,6 +10,11 @@ nothing of it. Here: decrypt, then keep the value outside the conversation:
 Safety net: every known value is masked in tool results (hook ``transform_tool_result``) and in frames sent to the
 hub. Everything is dropped 24 h after receipt and at gateway connect/stop.
 
+The other way (tool ``secret_offer``, hub/src/secretoffer.ts): the agent names a file of its terminal, this process
+reads it through Hermes' file backend (the value never goes through the model nor its provider), keeps it in memory
+(24 h at most, masked like the others) and the hub posts « agent offers NAME to X ». When X reveals it, X's browser
+sends an ephemeral key, the value is sealed for it (``seal``, info ``briefling-secret-offer-v1``) and forgotten.
+
 The registry is module-level: tools and hooks run outside the adapter (agent thread), keyed by thread.
 """
 
@@ -32,6 +37,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 logger = logging.getLogger(__name__)
 
 INFO = "briefling-secret-v1"  # protocol/secret.ts SECRET_INFO
+OFFER_INFO = "briefling-secret-offer-v1"  # protocol/secret.ts SECRET_OFFER_INFO
+VALUE_MAX = 8192  # SECRET_VALUE_MAX
 KINDS = ("password", "api_key", "private_key", "totp")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 EPK_RE = re.compile(r"^B[A-Za-z0-9_-]{86}$")      # SECRET_KEY_RE: uncompressed P-256 point
@@ -48,6 +55,7 @@ TOTP_ALGOS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.
 
 _lock = threading.Lock()
 _registry: Dict[str, Dict[str, Dict[str, Any]]] = {}   # thread -> name -> {kind, path, agent_path, value, at}
+_offers: Dict[str, Dict[str, Any]] = {}  # line (message id) -> {thread, name, kind, value, to, at}: offered, not revealed yet
 _seen: set = set()
 _seen_order: deque = deque()
 
@@ -103,10 +111,29 @@ def aad(space: str, thread: str, agent: str, name: str, kind: str) -> bytes:
     return "\n".join([INFO, space, thread, agent, name, kind]).encode()
 
 
-def derive_key(shared: bytes, epk_raw: bytes, own_pub_raw: bytes) -> bytes:
+def derive_key(shared: bytes, epk_raw: bytes, own_pub_raw: bytes, info: str = INFO) -> bytes:
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + own_pub_raw, info=INFO.encode()).derive(shared)
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_raw + own_pub_raw, info=info.encode()).derive(shared)
+
+
+def offer_aad(space: str, thread: str, msg: str, agent: str, name: str, kind: str) -> bytes:
+    """protocol/secret.ts secretOfferAad: binds the sealed value to its line."""
+    return "\n".join([OFFER_INFO, space, thread, msg, agent, name, kind]).encode()
+
+
+def seal(priv, epk: str, aad_bytes: bytes, value: str) -> Tuple[str, str]:
+    """(iv, ct) of ``value`` for the browser's ephemeral key ``epk``: ECDH + HKDF (OFFER_INFO) + AES-256-GCM."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        epk_raw = unb64u(epk)
+        shared = priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), epk_raw))
+        key = derive_key(shared, epk_raw, public_raw(priv), OFFER_INFO)
+        iv = os.urandom(12)
+        return b64u(iv), b64u(AESGCM(key).encrypt(iv, value.encode("utf-8"), aad_bytes))
+    except Exception as e:  # bad point: one code, nothing that could echo data
+        raise SecretError("seal") from e
 
 
 def decrypt(priv, space: str, thread: str, agent: str, name: str, kind: str, epk: str, iv: str, ct: str) -> str:
@@ -143,6 +170,7 @@ def purge_all() -> None:
     """Gateway connect (leftovers of a crash) and stop: no secret outlives the process that holds the key."""
     with _lock:
         _registry.clear()
+        _offers.clear()
     try:
         shutil.rmtree(root(), ignore_errors=True)
     except Exception:
@@ -150,7 +178,7 @@ def purge_all() -> None:
 
 
 def has_any() -> bool:
-    return bool(_registry)
+    return bool(_registry or _offers)
 
 
 def seen(secret_id: str) -> bool:
@@ -184,6 +212,9 @@ def expire(now: Optional[float] = None) -> None:
             for name, entry in list(_registry.get(thread, {}).items()):
                 if now - entry["at"] > TTL_S:
                     _drop(thread, name)
+        for msg, entry in list(_offers.items()):
+            if now - entry["at"] > TTL_S:
+                del _offers[msg]
 
 
 def _mkdir_private(path: Path) -> None:
@@ -246,6 +277,7 @@ def _candidates() -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     with _lock:
         entries = [(n, e["value"]) for t in _registry.values() for n, e in t.items()]
+        entries += [(e["name"], e["value"]) for e in _offers.values()]
     for name, value in entries:
         whole = value.strip()
         forms = {whole}
@@ -264,7 +296,7 @@ def _candidates() -> List[Tuple[str, str]]:
 
 
 def redact(text: str) -> str:
-    if not _registry or not isinstance(text, str):
+    if not has_any() or not isinstance(text, str):
         return text
     for needle, name in _candidates():
         if needle in text:
@@ -285,10 +317,121 @@ def redact_obj(obj: Any) -> Any:
 
 def transform_tool_result(tool_name: Any = None, args: Any = None, result: Any = None, **_: Any) -> Optional[str]:
     """Hermes hook: a tool output that contains a secret (the agent ran `cat` on the file) reaches the model masked."""
-    if not _registry or not isinstance(result, str):
+    if not has_any() or not isinstance(result, str):
         return None
     out = redact(result)
     return out if out != result else None
+
+
+# -- offered to a human (tool secret_offer) ----------------------------------
+
+def offer_value(raw: bytes, kind: str) -> str:
+    """The value of a file to offer: UTF-8, not empty, VALUE_MAX bytes at most; the trailing line break of a one-line
+    value dropped (``echo x > f`` adds one), a private key kept as is."""
+    if not raw.strip():
+        raise SecretError("empty")
+    if len(raw) > VALUE_MAX:
+        raise SecretError("too_long")
+    try:
+        value = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SecretError("not_text") from e
+    return value if kind == "private_key" else value.rstrip("\r\n")
+
+
+def read_agent_file(path: str, task_id: Any = None) -> bytes:
+    """Bytes of a file of the agent's terminal (its container, SSH host…) through Hermes' file backend, as its own
+    read_file would see it, but straight to this process: never in a tool result. The local backend reads it here."""
+    try:
+        from tools.file_tools import _get_file_ops
+        ops = _get_file_ops(str(task_id or "default"))
+    except Exception:  # an older Hermes without that helper: the gateway's own filesystem (local backend)
+        ops = None
+    if ops is None:
+        try:
+            with open(os.path.expanduser(path), "rb") as f:
+                return f.read(VALUE_MAX + 1)
+        except OSError as e:
+            raise SecretError("unreadable") from e
+    r = ops.read_file_bytes(path, max_bytes=VALUE_MAX)
+    if getattr(r, "error", None):
+        raise SecretError("too_long" if "too large" in str(r.error).lower() else "unreadable")
+    try:
+        return base64.b64decode(r.base64_content or "")
+    except Exception as e:
+        raise SecretError("unreadable") from e
+
+
+def offer_keep(msg: str, thread: str, name: str, kind: str, value: str, to: str, now: Optional[float] = None) -> None:
+    with _lock:
+        _offers[msg] = {"thread": thread, "name": name, "kind": kind, "value": value, "to": to,
+                        "at": time.time() if now is None else now}
+
+
+def offer_take(msg: str, thread: str, frm: str, name: str, kind: str) -> str:
+    """The offered value, forgotten as it is handed out (one reveal). SecretError 'gone' (unknown, expired, another
+    line) or 'not_allowed' (not the human it was offered to: the value stays for them)."""
+    expire()
+    with _lock:
+        e = _offers.get(msg)
+        if not e or e["thread"] != thread or e["name"] != name or e["kind"] != kind:
+            raise SecretError("gone")
+        if e["to"] != frm:
+            raise SecretError("not_allowed")
+        del _offers[msg]
+        return e["value"]
+
+
+SECRET_OFFER_SCHEMA = {
+    "name": "secret_offer",
+    "description": (
+        "Hand a credential to a human, outside the conversation. Write the value to a file of your "
+        "terminal first (never print it), then call this with that file: the plugin reads it directly, so the value never "
+        "goes through you, and posts a line with a Reveal button only that human sees. One reveal, then it is forgotten; "
+        "kept 24 h at most. Delete the file afterwards if it was only for this."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Name shown to the human, letters, digits and _ (e.g. DB_PASSWORD)."},
+            "kind": {"type": "string", "enum": list(KINDS), "description": "What it is."},
+            "file": {"type": "string", "description": "Path of the file holding the value, in your terminal (8 KB max)."},
+            "to": {"type": "string", "description": "The trusted member who may reveal it, by name. Default: the person whose message started this turn."},
+        },
+        "required": ["name", "kind", "file"],
+    },
+}
+
+OFFER_ERRORS = {
+    "empty": "the file is empty.", "too_long": "the file is over 8 KB.", "not_text": "the file is not UTF-8 text.",
+    "unreadable": "the file cannot be read in your terminal (path, permissions).",
+}
+
+
+def secret_offer_tool(args: Dict[str, Any], task_id: Any = None, **_: Any) -> str:
+    """Tool handler (agent thread): reads the file on the agent's backend, then the adapter posts the offer."""
+    from tools.registry import tool_error
+    from gateway.session_context import get_session_env
+    from .adapter import _bad_args, _on_adapter, _session_thread
+    thread, err = _session_thread("secret_offer")
+    if err:
+        return tool_error(err)
+    a = args or {}
+    name, kind, path = str(a.get("name") or "").strip(), str(a.get("kind") or "").strip(), str(a.get("file") or "").strip()
+    to = str(a.get("to") or "").strip() or get_session_env("HERMES_SESSION_USER_ID", "")
+    if not NAME_RE.match(name):
+        return _bad_args("secret_offer", "name: letters, digits and _, starting with a letter (64 max).")
+    if kind not in KINDS:
+        return _bad_args("secret_offer", f"kind: one of {', '.join(KINDS)}.")
+    if not path or len(path) > 1024 or "\x00" in path:
+        return _bad_args("secret_offer", "file: the path of the file holding the value.")
+    if not to:
+        return _bad_args("secret_offer", "to: name the member who may reveal it (no person started this turn).")
+    try:
+        value = offer_value(read_agent_file(path, task_id), kind)
+    except SecretError as e:
+        return tool_error(f"secret_offer: {OFFER_ERRORS.get(e.code, e.code)}")
+    return _on_adapter("secret_offer", thread, lambda ad: ad.offer_secret(thread, name, kind, to, value))
 
 
 # -- TOTP (RFC 6238) -------------------------------------------------------

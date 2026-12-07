@@ -73,6 +73,9 @@ Lifecycle hooks map to the hub protocol (protocol/frames.ts in the briefling rep
 - hub ``secret.deliver`` -> ``secret.received``: a secret a trusted human handed to the agent, end-to-end encrypted
   for the in-memory key reported at subscribe (``plugin.secret_key``); stored outside the conversation (vault.py),
   tool ``secret_totp`` for MFA codes.
+- tool ``secret_offer`` -> ``secretoffer.offer`` (``secretoffer.offered``): the other way, a value read from a file of the
+  agent's terminal, kept in memory for one trusted human; hub ``secretoffer.request`` (they clicked Reveal) ->
+  ``secretoffer.sealed``, sealed for their browser's ephemeral key, then forgotten (vault.py).
 
 Config (env, or ``platforms.briefling.extra``): BRIEFLING_WS_URL, BRIEFLING_TOKEN_URL,
 BRIEFLING_CLIENT_ID, BRIEFLING_CLIENT_SECRET, BRIEFLING_SPACES (comma-separated, or ``*`` = every space
@@ -300,7 +303,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.126"
+VERSION = "0.3.127"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1295,7 +1298,7 @@ class BrieflingAdapter(BasePlatformAdapter):
         ws = self._ws
         if ws is None or ws.closed:
             return False
-        if vault.has_any() and frame.get("type") != "secret.received":
+        if vault.has_any() and frame.get("type") not in ("secret.received", "secretoffer.sealed"):  # ciphertext: masking could corrupt it
             frame = vault.redact_obj(frame)  # safety net: a value the agent echoed never reaches the hub
         data = json.dumps({"v": PROTOCOL_VERSION, **frame})
         if frame.get("type") == "browser.frame" and len(data.encode()) > bthumb.FRAME_MAX:
@@ -1340,6 +1343,8 @@ class BrieflingAdapter(BasePlatformAdapter):
             await self._on_deliver(frame)
         elif kind == "secret.deliver":
             await self._on_secret(frame)
+        elif kind == "secretoffer.request":
+            await self._on_offer_request(frame)
         elif kind == "turn.stop":
             self._on_stop(frame)
         elif kind == "browser.watchers":
@@ -1379,7 +1384,7 @@ class BrieflingAdapter(BasePlatformAdapter):
         elif kind == "release":  # pushed by the hub once per deploy: no wait for the next connection
             self._offer_update(frame.get("release"))
         elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
-                      "flow.switched", "preview.shared"):
+                      "flow.switched", "preview.shared", "secretoffer.offered"):
             fut = self._waiting.pop(str(frame.get("client_id")), None)
             if fut and not fut.done():
                 fut.set_result(frame)
@@ -1480,6 +1485,52 @@ class BrieflingAdapter(BasePlatformAdapter):
             ok = False
             logger.warning("[%s] secret %s refused: %s", self.name, sid, type(e).__name__)
         await self._send_frame({"type": "secret.received", "thread": thread, "id": sid, "ok": ok})
+
+    async def offer_secret(self, thread: str, name: str, kind: str, to: str, value: str) -> Dict[str, Any]:
+        """Tool ``secret_offer``: the hub posts the line for `to`; the value stays here (vault) until revealed."""
+        if self._secret_key is None:
+            return {"ok": False, "error": "off", "detail": "secrets are off on this gateway (Python package cryptography missing)."}
+        try:
+            ack = await self._request({"type": "secretoffer.offer", "thread": thread, "name": name, "kind": kind, "to": to,
+                                       "key": vault.public_key(self._secret_key)})
+        except HubRefused as e:
+            detail = {"bad_to": e.detail or "to: a trusted member of the space.", "no_turn": "only during your turn.",
+                      "stale_key": "the gateway reconnected meanwhile: try again."}.get(e.code, e.code)
+            return {"ok": False, "error": e.code, "detail": detail}
+        except (ConnectionError, asyncio.TimeoutError):
+            return {"ok": False, "error": "hub_unreachable", "detail": "briefling hub not reachable, try again later."}
+        vault.offer_keep(str(ack.get("msg_id")), thread, name, kind, value, str(ack.get("to") or ""))
+        logger.info("[%s] secret %s (%s) offered in thread %s", self.name, name, kind, thread)
+        who = ack.get("to_name") or "them"
+        return {"ok": True, "line": ack.get("msg_id"), "detail": f"Offered to {who}: a Reveal button only they see, one reveal, "
+                "24 h at most. Never repeat the value in the conversation; delete the file if it was only for this."}
+
+    async def _on_offer_request(self, frame: Dict[str, Any]) -> None:
+        """Hub ``secretoffer.request``: the human the secret was offered to clicked Reveal. Seal it for their browser's
+        ephemeral key, forget it, answer ``secretoffer.sealed``. Only reason codes are logged."""
+        f = {k: frame.get(k) for k in ("id", "req", "conn", "space", "thread", "agent", "from", "name", "kind", "epk")}
+        if not (all(isinstance(v, str) and v for v in f.values()) and ID_RE.match(f["thread"]) and ID_RE.match(f["space"])
+                and len(f["id"]) <= vault.ID_MAX and len(f["req"]) <= 64 and len(f["conn"]) <= 256 and vault.EPK_RE.match(f["epk"])):
+            return
+        if vault.seen(f"offer:{f['req']}"):  # also sent to our other live connection: answered once
+            return
+        out: Dict[str, Any] = {"type": "secretoffer.sealed", "thread": f["thread"], "id": f["id"], "req": f["req"], "conn": f["conn"]}
+        try:
+            if self._secret_key is None:
+                raise vault.SecretError("gone")
+            if not self.allows(f["from"], f["space"]):  # second gate, independent from the hub's
+                raise vault.SecretError("not_allowed")
+            value = vault.offer_take(f["id"], f["thread"], f["from"], f["name"], f["kind"])
+            iv, ct = vault.seal(self._secret_key, f["epk"], vault.offer_aad(f["space"], f["thread"], f["id"], f["agent"], f["name"], f["kind"]), value)
+            out.update(ok=True, key=vault.public_key(self._secret_key), iv=iv, ct=ct)
+            logger.info("[%s] secret %s revealed in thread %s", self.name, f["name"], f["thread"])
+        except vault.SecretError as e:
+            out.update(ok=False, code=e.code)
+            logger.warning("[%s] secret reveal %s refused: %s", self.name, f["id"], e.code)
+        except Exception as e:  # never let the value reach a traceback
+            out.update(ok=False, code="error")
+            logger.warning("[%s] secret reveal %s refused: %s", self.name, f["id"], type(e).__name__)
+        await self._send_frame(out)
 
     def _on_stop(self, frame: Dict[str, Any]) -> None:
         """Stop button (hub ``turn.stop``, trusted human already checked there): the gateway's own ``/stop``, which
@@ -3649,6 +3700,8 @@ def register(ctx) -> None:
                           description=FLOW_SWITCH_SCHEMA["description"], emoji="🔀")
         _register_tool(ctx, name="secret_totp", toolset="briefling", schema=vault.SECRET_TOTP_SCHEMA,
                           handler=vault.secret_totp_tool, description=vault.SECRET_TOTP_SCHEMA["description"], emoji="🔑")
+        _register_tool(ctx, name="secret_offer", toolset="briefling", schema=vault.SECRET_OFFER_SCHEMA,
+                          handler=vault.secret_offer_tool, description=vault.SECRET_OFFER_SCHEMA["description"], emoji="🔑")
         if logs_tool_on():
             _register_tool(ctx, name="logs_read", toolset="briefling", schema=LOGS_READ_SCHEMA, handler=logs_read_tool,
                               description=LOGS_READ_SCHEMA["description"], emoji="🪵")
