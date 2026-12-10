@@ -31,6 +31,10 @@ def pause_reason(text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+FAILED_LINE = ("⏸️ Hermes could not restart this conversation's session on its own: send /reset here, approve it, "
+               "then your message again.")
+
+
 def notice_line(reason: str) -> str:
     return (f"♻️ Hermes session restarted: Hermes could not resume this conversation after a restart ({reason}). "
             "The message is answered in a fresh session, with this conversation's summary and last messages.")

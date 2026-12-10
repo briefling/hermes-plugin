@@ -310,7 +310,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.131"
+VERSION = "0.3.132"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1094,6 +1094,7 @@ class BrieflingAdapter(BasePlatformAdapter):
         # synthetic /reset ids (their reply and processing hooks are ours), the last resume per thread (no loop).
         self._inbound: Dict[str, MessageEvent] = {}
         self._reset_ids: set = set()
+        self._resets: Dict[str, Dict[str, Any]] = {}  # thread -> its running /reset: id, confirmation asked, done
         self._resumed_at: Dict[str, float] = {}
         self._resume_tasks: set = set()
         self._bg = background.Tracker()  # what the hub was last told of each thread's background work
@@ -1609,19 +1610,27 @@ class BrieflingAdapter(BasePlatformAdapter):
 
     async def _reset_and_replay(self, event: MessageEvent, intro: str) -> None:
         """The gateway's own /reset (as a human would send it, verbatim), then the message again in the new session."""
-        key = self._event_session_key(event)
+        key, thread = self._event_session_key(event), str(event.source.chat_id)
         reset_id = f"reset-{new_id()}"
         try:
             if not await self._until_idle(key):
                 logger.warning("[%s] resume of %s: the paused turn never ended", self.name, event.source.chat_id)
                 return
             self._reset_ids.add(reset_id)
+            done: asyncio.Future = asyncio.get_running_loop().create_future()
+            self._resets[thread] = {"id": reset_id, "asked": False, "done": done}
             await self.handle_message(MessageEvent(
                 text="/reset", message_type=MessageType.TEXT, source=dataclasses.replace(event.source, message_id=reset_id),
                 message_id=reset_id, timestamp=datetime.now(tz=timezone.utc)))
             await asyncio.sleep(0)
-            if not await self._until_idle(key):
-                logger.warning("[%s] resume of %s: /reset never ended", self.name, event.source.chat_id)
+            ok = await self._until_idle(key)
+            with contextlib.suppress(asyncio.TimeoutError):
+                ok = ok and await asyncio.wait_for(asyncio.shield(done), rs.IDLE_WAIT_S)
+            if not (ok and done.done() and done.result()):
+                # Never replay into the paused session: Hermes notifies a pause once, the replay would vanish silently.
+                logger.warning("[%s] resume of %s: /reset did not run, message not replayed", self.name, thread)
+                await self._send_frame({"type": "message.final", "thread": thread, "msg_id": new_id(),
+                                        "text": rs.FAILED_LINE, "rev": self._next_rev(), "notice": True})
                 return
             replay_id = f"{event.message_id}-resumed"  # a new provider id: the old one is admitted with other content
             await self.handle_message(dataclasses.replace(
@@ -1630,6 +1639,29 @@ class BrieflingAdapter(BasePlatformAdapter):
             logger.warning("[%s] resume of %s failed", self.name, event.source.chat_id, exc_info=True)
         finally:
             self._reset_ids.discard(reset_id)
+            if (self._resets.get(thread) or {}).get("id") == reset_id:
+                del self._resets[thread]
+
+    async def send_slash_confirm(self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
+                                 metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        """The gateway asks to confirm a destructive command (approvals.destructive_slash_confirm, on by default). For
+        the plugin's own /reset (_reset_and_replay) it is answered « once » here, as a button adapter does
+        (tools.slash_confirm.resolve), after the command's processing returns; a human's /reset keeps the text prompt."""
+        pending = self._resets.get(chat_id)
+        if not pending or pending["asked"]:
+            return await super().send_slash_confirm(chat_id, title, message, session_key, confirm_id, metadata=metadata)
+        pending["asked"] = True
+
+        async def confirm() -> None:
+            from tools import slash_confirm
+            await asyncio.sleep(0)  # registered before this call; resolved once the /reset processing returned
+            out = await slash_confirm.resolve(session_key, confirm_id, "once")
+            if not pending["done"].done():
+                pending["done"].set_result(out is not None)  # None: stale or superseded, the reset did not run
+        task = asyncio.get_running_loop().create_task(confirm())
+        self._resume_tasks.add(task)
+        task.add_done_callback(self._resume_tasks.discard)
+        return SendResult(success=True, message_id=None)
 
     def _mounted(self, space: str) -> bool:
         """This space's project folder is mounted in the session's sandbox (projects.py, same check as the hook)."""
@@ -1680,6 +1712,9 @@ class BrieflingAdapter(BasePlatformAdapter):
             self._stop_ids.discard(reply_to)
             return SendResult(success=True, message_id=None)
         if reply_to and reply_to in self._reset_ids:  # the gateway's reply to our /reset: the resume line says it
+            pending = self._resets.get(chat_id)
+            if pending and pending["id"] == reply_to and not pending["asked"] and not pending["done"].done():
+                pending["done"].set_result(True)  # no confirmation asked: this reply is the reset's own
             return SendResult(success=True, message_id=None)
         reason = rs.pause_reason(content)
         if reason and await self._resume_paused(chat_id, reply_to, reason):
