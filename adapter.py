@@ -176,6 +176,7 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     DOCUMENT_WRITE_SCHEMA,
     DOCUMENT_READ_SCHEMA,
     DOC_ERRORS,
+    doc_refused,
     build_document_write,
     build_document_read,
     document_result,
@@ -310,7 +311,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.132"
+VERSION = "0.3.133"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -2163,7 +2164,7 @@ class BrieflingAdapter(BasePlatformAdapter):
         try:
             res = await self._request({**frame, "thread": thread}, timeout=30)
         except HubRefused as e:
-            return {"ok": False, "error": e.code, "detail": DOC_ERRORS.get(e.code, e.code)}
+            return doc_refused(e.code, e.detail)
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
         return document_result(frame, res)
