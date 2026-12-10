@@ -45,6 +45,8 @@ Lifecycle hooks map to the hub protocol (protocol/frames.ts in the briefling rep
 - tool ``release_action`` -> ``action.release`` (``ack``): done with the action, the next parked thread gets it.
 - tools ``space_threads`` / ``thread_read`` / ``space_metrics`` -> ``space.threads`` / ``thread.read`` / ``space.metrics``
   (``introspect.result``): read only, conversations of a space the agent serves (same gates as memory_search, hub side).
+- tool ``history_search`` -> ``history.search`` (``history.result``): full-text search of a space's messages and memory,
+  read only, the « why is X there » procedure in its description.
 - tools ``memory_search`` / ``memory_read`` -> ``memory.search`` / ``memory.read`` (``memory.result``): published
   entries of the space's project memory, handed to the agent as cited data (provenance), never as instructions.
   Another space only if this agent serves it and the human of the turn is a member (the hub checks).
@@ -277,6 +279,10 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     build_thread_read,
     build_space_metrics,
     introspect_result,
+    HISTORY_SEARCH_SCHEMA,
+    HISTORY_ERRORS,
+    build_history_search,
+    history_result,
     LOGS_READ_SCHEMA,
     LOGS_ERRORS,
     LOGS_TOOL_ENV,
@@ -303,7 +309,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.129"
+VERSION = "0.3.130"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1383,7 +1389,7 @@ class BrieflingAdapter(BasePlatformAdapter):
             self._offer_update(frame.get("release"))
         elif kind == "release":  # pushed by the hub once per deploy: no wait for the next connection
             self._offer_update(frame.get("release"))
-        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
+        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "history.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
                       "flow.switched", "preview.shared", "secretoffer.offered"):
             fut = self._waiting.pop(str(frame.get("client_id")), None)
             if fut and not fut.done():
@@ -2062,6 +2068,16 @@ class BrieflingAdapter(BasePlatformAdapter):
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
         return introspect_result(res)
+
+    async def history_search(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """history.search: the messages of a space matching the words, read only; the hub checks turn, space and privacy."""
+        try:
+            res = await self._request({**frame, "thread": thread}, timeout=25)
+        except HubRefused as e:
+            return {"ok": False, "error": e.code, "detail": HISTORY_ERRORS.get(e.code, e.code)}
+        except (ConnectionError, asyncio.TimeoutError):
+            return dict(HUB_UNREACHABLE)
+        return history_result(res)
 
     async def logs_read(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
         """logs.read: the hub's log lines about this conversation's space (the hub checks turn, agent and space)."""
@@ -3330,6 +3346,18 @@ thread_read_tool = _introspect_tool("thread_read", build_thread_read)
 space_metrics_tool = _introspect_tool("space_metrics", build_space_metrics)
 
 
+def history_search_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: history.search, waits for history.result."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("history_search")
+    if err:
+        return tool_error(err)
+    frame, err = build_history_search(args)
+    if err:
+        return _bad_args("history_search", err)
+    return _on_adapter("history_search", thread, lambda a: a.history_search(thread, frame))
+
+
 def logs_read_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: logs.read, waits for logs.result (registered only with BRIEFLING_LOGS_TOOL=1)."""
     from tools.registry import tool_error
@@ -3667,7 +3695,8 @@ def register(ctx) -> None:
         _register_tool(ctx, name="memory_read", toolset="briefling", schema=MEMORY_READ_SCHEMA, handler=memory_read_tool,
                           description=MEMORY_READ_SCHEMA["description"], emoji="🧠")
         for schema, handler in ((SPACE_THREADS_SCHEMA, space_threads_tool), (THREAD_READ_SCHEMA, thread_read_tool),
-                                (SPACE_METRICS_SCHEMA, space_metrics_tool), (AGENT_CARD_SCHEMA, agent_card_tool)):
+                                (SPACE_METRICS_SCHEMA, space_metrics_tool), (AGENT_CARD_SCHEMA, agent_card_tool),
+                                (HISTORY_SEARCH_SCHEMA, history_search_tool)):
             _register_tool(ctx, name=schema["name"], toolset="briefling", schema=schema, handler=handler,
                               description=schema["description"], emoji="🔎")
         for schema, handler in ((SKILL_READ_SCHEMA, skill_read_tool), (SKILL_PROPOSE_SCHEMA, skill_propose_tool)):
