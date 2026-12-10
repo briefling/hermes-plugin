@@ -139,6 +139,7 @@ from . import pwthumb
 from . import projects as proj
 from . import approvals as apv
 from . import voicekit as vk
+from . import resume as rs
 from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read them from here)
     build_turn_outcome, build_propose_thread, build_propose_issue, build_space_about, build_topic_title, build_action,
     build_pushed_commits, build_memory_search, build_memory_read, build_memory_propose,
@@ -309,7 +310,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.130"
+VERSION = "0.3.131"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1089,6 +1090,12 @@ class BrieflingAdapter(BasePlatformAdapter):
         self._stop_asked: Dict[str, str] = {}  # thread -> who asked the hub to stop its running turn
         self._stop_ids: set = set()  # message ids of the synthetic /stop events: the gateway's reply to them is dropped
         self._stop_tasks: set = set()
+        # Pause « could not be re-authorized » (resume.py): the inbound events by message id (the one to replay), the
+        # synthetic /reset ids (their reply and processing hooks are ours), the last resume per thread (no loop).
+        self._inbound: Dict[str, MessageEvent] = {}
+        self._reset_ids: set = set()
+        self._resumed_at: Dict[str, float] = {}
+        self._resume_tasks: set = set()
         self._bg = background.Tracker()  # what the hub was last told of each thread's background work
         self._bg_task: Optional[asyncio.Task] = None
         # Flow (docs/design-flow.md, flowrunner.py): board engine per (space, agent), from the settings file
@@ -1562,6 +1569,68 @@ class BrieflingAdapter(BasePlatformAdapter):
         self._stop_tasks.add(task)
         task.add_done_callback(self._stop_tasks.discard)
 
+    async def handle_message(self, event: MessageEvent) -> None:
+        if event.message_id and not event.get_command():  # the message a pause notice may answer (_resume_paused)
+            self._inbound[str(event.message_id)] = event
+            while len(self._inbound) > 64:
+                self._inbound.pop(next(iter(self._inbound)))
+        await super().handle_message(event)
+
+    async def _resume_paused(self, thread: str, reply_to: Optional[str], reason: str) -> bool:
+        """Pause notice « could not be re-authorized » for the message ``reply_to`` (resume.py): reads the preamble
+        while the turn still runs (the hub reads back only during one), posts the resume line, then a task waits for the
+        turn to end, sends /reset and replays the message. False = the notice is shown as is (message unknown, or a
+        second pause right after a resume: no loop)."""
+        event = self._inbound.pop(str(reply_to or ""), None)
+        now = time.monotonic()
+        if event is None or now - self._resumed_at.get(thread, -rs.COOLDOWN_S) < rs.COOLDOWN_S:
+            logger.warning("[%s] paused conversation %s (%s) left to the human", self.name, thread, reason)
+            return False
+        self._resumed_at[thread] = now
+        res = await self.introspect(thread, {"type": "thread.read", "target": thread})
+        if not res.get("ok"):
+            logger.warning("[%s] resume of %s: no preamble from the hub (%s)", self.name, thread, res.get("error"))
+        intro = rs.preamble(res.get("read") if res.get("ok") else None, str(event.message_id))
+        await self._send_frame({"type": "message.final", "thread": thread, "msg_id": new_id(), "text": rs.notice_line(reason),
+                                "rev": self._next_rev(), "notice": True})
+        logger.info("[%s] paused conversation %s (%s): session reset, message replayed", self.name, thread, reason)
+        task = asyncio.get_running_loop().create_task(self._reset_and_replay(event, intro))
+        self._resume_tasks.add(task)
+        task.add_done_callback(self._resume_tasks.discard)
+        return True
+
+    async def _until_idle(self, key: str) -> bool:
+        end = time.monotonic() + rs.IDLE_WAIT_S
+        while key in self._active_sessions:
+            if time.monotonic() > end:
+                return False
+            await asyncio.sleep(0.1)
+        return True
+
+    async def _reset_and_replay(self, event: MessageEvent, intro: str) -> None:
+        """The gateway's own /reset (as a human would send it, verbatim), then the message again in the new session."""
+        key = self._event_session_key(event)
+        reset_id = f"reset-{new_id()}"
+        try:
+            if not await self._until_idle(key):
+                logger.warning("[%s] resume of %s: the paused turn never ended", self.name, event.source.chat_id)
+                return
+            self._reset_ids.add(reset_id)
+            await self.handle_message(MessageEvent(
+                text="/reset", message_type=MessageType.TEXT, source=dataclasses.replace(event.source, message_id=reset_id),
+                message_id=reset_id, timestamp=datetime.now(tz=timezone.utc)))
+            await asyncio.sleep(0)
+            if not await self._until_idle(key):
+                logger.warning("[%s] resume of %s: /reset never ended", self.name, event.source.chat_id)
+                return
+            replay_id = f"{event.message_id}-resumed"  # a new provider id: the old one is admitted with other content
+            await self.handle_message(dataclasses.replace(
+                event, text=intro + event.text, message_id=replay_id, source=dataclasses.replace(event.source, message_id=replay_id)))
+        except Exception:
+            logger.warning("[%s] resume of %s failed", self.name, event.source.chat_id, exc_info=True)
+        finally:
+            self._reset_ids.discard(reset_id)
+
     def _mounted(self, space: str) -> bool:
         """This space's project folder is mounted in the session's sandbox (projects.py, same check as the hook)."""
         return bool(self._projects and space and proj.project_dir(self._projects_root, self._projects, space))
@@ -1609,6 +1678,11 @@ class BrieflingAdapter(BasePlatformAdapter):
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         if reply_to and reply_to in self._stop_ids:  # the gateway's reply to our /stop: the hub's line says it
             self._stop_ids.discard(reply_to)
+            return SendResult(success=True, message_id=None)
+        if reply_to and reply_to in self._reset_ids:  # the gateway's reply to our /reset: the resume line says it
+            return SendResult(success=True, message_id=None)
+        reason = rs.pause_reason(content)
+        if reason and await self._resume_paused(chat_id, reply_to, reason):
             return SendResult(success=True, message_id=None)
         if chat_id in self._answered and not is_notice(content, metadata):
             logger.info("[%s] final reply dropped in %s: turn_outcome already posted the answer", self.name, chat_id)
@@ -2423,7 +2497,7 @@ class BrieflingAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         thread = getattr(event.source, "chat_id", None)
-        if thread:
+        if thread and getattr(event, "message_id", None) not in self._reset_ids:  # our /reset is no turn of its own
             await self._start_turn(thread)
 
     async def _start_turn(self, thread: str, owed: Optional[str] = None) -> None:
@@ -2444,7 +2518,7 @@ class BrieflingAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         thread = getattr(event.source, "chat_id", None)
-        if not thread:
+        if not thread or getattr(event, "message_id", None) in self._reset_ids:
             return
         msg_id = str(getattr(event, "message_id", "") or "")
         if run_active(thread):
