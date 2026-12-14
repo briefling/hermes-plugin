@@ -185,6 +185,20 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     build_skill_propose,
     skill_result,
     AGENT_CARD_ERRORS,
+    SF_ERRORS,
+    SPACE_FILE_PUT_SCHEMA,
+    SPACE_FILES_SCHEMA,
+    SPACE_FILE_GET_SCHEMA,
+    build_space_file_put,
+    build_space_files,
+    build_space_file_get,
+    sf_commit_frame,
+    sf_is_text,
+    sf_text,
+    sf_version_mime,
+    space_file_meta,
+    space_file_put_result,
+    space_files_result,
     AGENT_CARD_SCHEMA,
     PROPOSE_ACTION_ERRORS,
     PROPOSE_ACTION_SCHEMA,
@@ -311,7 +325,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.134"
+VERSION = "0.3.135"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1398,7 +1412,7 @@ class BrieflingAdapter(BasePlatformAdapter):
             self._offer_update(frame.get("release"))
         elif kind == "release":  # pushed by the hub once per deploy: no wait for the next connection
             self._offer_update(frame.get("release"))
-        elif kind in ("upload.ready", "ack", "applet.list", "action.result", "memory.result", "introspect.result", "history.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
+        elif kind in ("upload.ready", "ack", "applet.list", "spacefile.item", "spacefile.list", "spacefile.link", "action.result", "memory.result", "introspect.result", "history.result", "agentcard.result", "logs.result", "radar.edited", "skill.result", "skill.proposed", "doc.result", "doc.text", "memory.proposed", "memory.kept", "memory.reviewed", "memory.tagged", "memory.tagmerged", "memory.threadtagged", "flow.result", "board.items", "board.written", "mail.imported", "exchange.read",
                       "flow.switched", "preview.shared", "secretoffer.offered"):
             fut = self._waiting.pop(str(frame.get("client_id")), None)
             if fut and not fut.done():
@@ -2138,6 +2152,86 @@ class BrieflingAdapter(BasePlatformAdapter):
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
         return memory_result(res)
+
+    async def _upload_bytes(self, thread: str, data: bytes, name: str, mime: str) -> str:
+        """Bytes into the thread's space through the presigned S3 form of the attachments; the upload's id. Raises
+        HubRefused (the hub's code, or file_too_large / file_not_uploaded checked here)."""
+        space = self._thread_space.get(thread)
+        if not space or not self._session:
+            raise ConnectionError("hub not connected")
+        if not 0 < len(data) <= max_file_bytes(mime):
+            raise HubRefused("file_too_large" if data else "bad_frame")
+        ready = await self._request({"type": "upload", "space": space, "name": name, "mime": mime, "size": len(data)})
+        form = aiohttp.FormData()
+        for k, v in (ready.get("post") or {}).get("fields", {}).items():
+            form.add_field(k, v)
+        form.add_field("file", data, filename=name, content_type=mime)  # must be the last field
+        async with self._session.post(ready["post"]["url"], data=form,
+                                      timeout=aiohttp.ClientTimeout(total=120 * max_file_bytes(mime) // MAX_FILE_BYTES)) as r:
+            if r.status not in (200, 201, 204):
+                logger.warning("[%s] S3 upload failed: %s", self.name, r.status)
+                raise HubRefused("file_not_uploaded")
+        return str(ready["file"]["id"])
+
+    async def space_file_put(self, thread: str, frame: Dict[str, Any], data: Optional[bytes]) -> Dict[str, Any]:
+        """space_file_put: an agent's document published by its id, or the file read on the agent's backend
+        (`data`) uploaded then committed (hub/src/files.ts)."""
+        try:
+            if frame["type"] == "spacefile.commit":
+                name = frame.get("name") or vault.download_name(frame["path"])
+                mime = AUDIO_TYPES.get(os.path.splitext(name)[1].lower()) or mimetypes.guess_type(name)[0] or "application/octet-stream"
+                frame = sf_commit_frame(frame, await self._upload_bytes(thread, data or b"", name, mime))
+            res = await self._request({**frame, "thread": thread})
+        except HubRefused as e:
+            return {"ok": False, "error": e.code, "detail": SF_ERRORS.get(e.code, e.code)}
+        except (ConnectionError, asyncio.TimeoutError, aiohttp.ClientError):
+            return dict(HUB_UNREACHABLE)
+        return space_file_put_result(res)
+
+    async def space_files(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """space_files: spacefile.list (the hub checks turn, space and module)."""
+        try:
+            res = await self._request({**frame, "thread": thread})
+        except HubRefused as e:
+            return {"ok": False, "error": e.code, "detail": SF_ERRORS.get(e.code, e.code)}
+        except (ConnectionError, asyncio.TimeoutError):
+            return dict(HUB_UNREACHABLE)
+        return space_files_result(frame, res)
+
+    async def space_file_get(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """space_file_get: the version's link from the hub, downloaded here into the document cache (the agent's
+        terminal sees it: vault.agent_path); a text file's head also comes in the result."""
+        try:
+            res = await self._request({**frame, "thread": thread})
+        except HubRefused as e:
+            return {"ok": False, "error": e.code, "detail": SF_ERRORS.get(e.code, e.code)}
+        except (ConnectionError, asyncio.TimeoutError):
+            return dict(HUB_UNREACHABLE)
+        out = space_file_meta(res)
+        url, mime = res.get("url"), sf_version_mime(res)
+        if not is_s3_url(url) or not self._session:
+            return {**out, "ok": False, "error": "not_downloaded", "detail": "The file's link is not one this host fetches."}
+        cap = max_file_bytes(mime)
+        try:
+            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=60 * cap // MAX_FILE_BYTES)) as r:
+                buf = bytearray()
+                if r.status == 200 and (r.content_length or 0) <= cap:
+                    async for chunk in r.content.iter_chunked(65536):
+                        buf += chunk
+                        if len(buf) > cap:
+                            break
+                if r.status != 200 or len(buf) > cap or (r.content_length is not None and len(buf) != r.content_length):
+                    return {**out, "ok": False, "error": "not_downloaded", "detail": "Download failed (gone or too big): try again."}
+            path = await cache_document_from_bytes_async(bytes(buf), vault.download_name(str(out.get("name") or "file")))
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+            logger.warning("[%s] space file download failed: %s", self.name, type(e).__name__)
+            return {**out, "ok": False, "error": "not_downloaded", "detail": "Download failed: try again."}
+        out["path"] = vault.agent_path(Path(path))
+        if sf_is_text(mime):
+            out["text"], cut = sf_text(bytes(buf))
+            if cut:
+                out["text_cut"] = "first 100 KB: read the rest at path"
+        return out
 
     async def agent_card(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
         """agentcard.write / agentcard.read: the agents' identity cards (the hub checks turn, membership and space)."""
@@ -2931,6 +3025,50 @@ def _document_tool(name: str, build: Any, args: Dict[str, Any]) -> str:
 def document_write_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: doc.write, waits for doc.result."""
     return _document_tool("document_write", build_document_write, args)
+
+
+def space_file_put_tool(args: Dict[str, Any], task_id: Any = None, **_: Any) -> str:
+    """Tool handler: a file read on the agent's backend (as its own read_file sees it, never in a tool result) or a
+    document id; the adapter uploads and commits, or publishes."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("space_file_put")
+    if err:
+        return tool_error(err)
+    frame, ferr = build_space_file_put(args or {})
+    if ferr:
+        return _bad_args("space_file_put", ferr)
+    data = None
+    if frame["type"] == "spacefile.commit":
+        try:
+            data = vault.read_agent_file(frame["path"], task_id, MAX_ARCHIVE_BYTES)
+        except vault.SecretError as e:
+            return tool_error("space_file_put: " + ("the file is too big (20 MB at most, 100 MB for a zip archive)." if e.code == "too_long"
+                                                    else "the file cannot be read in your terminal (path, permissions)."))
+    return _on_adapter("space_file_put", thread, lambda a: a.space_file_put(thread, frame, data), timeout=300)
+
+
+def space_files_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: spacefile.list, waits for spacefile.list."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("space_files")
+    if err:
+        return tool_error(err)
+    frame, ferr = build_space_files(args or {})
+    if ferr:
+        return _bad_args("space_files", ferr)
+    return _on_adapter("space_files", thread, lambda a: a.space_files(thread, frame))
+
+
+def space_file_get_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: spacefile.get, then the download into the document cache."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("space_file_get")
+    if err:
+        return tool_error(err)
+    frame, ferr = build_space_file_get(args or {})
+    if ferr:
+        return _bad_args("space_file_get", ferr)
+    return _on_adapter("space_file_get", thread, lambda a: a.space_file_get(thread, frame), timeout=300)
 
 
 def document_read_tool(args: Dict[str, Any], **_: Any) -> str:
@@ -3815,6 +3953,10 @@ def register(ctx) -> None:
         for schema, handler in ((DOCUMENT_WRITE_SCHEMA, document_write_tool), (DOCUMENT_READ_SCHEMA, document_read_tool)):
             _register_tool(ctx, name=schema["name"], toolset="briefling", schema=schema, handler=handler,
                               description=schema["description"], emoji="📄")
+        for schema, handler in ((SPACE_FILE_PUT_SCHEMA, space_file_put_tool), (SPACE_FILES_SCHEMA, space_files_tool),
+                                (SPACE_FILE_GET_SCHEMA, space_file_get_tool)):
+            _register_tool(ctx, name=schema["name"], toolset="briefling", schema=schema, handler=handler,
+                              description=schema["description"], emoji="🗂️")
         _register_tool(ctx, name="mail_import", toolset="briefling", schema=MAIL_IMPORT_SCHEMA, handler=mail_import_tool,
                           description=MAIL_IMPORT_SCHEMA["description"], emoji="✉️")
         _register_tool(ctx, name="applet_propose", toolset="briefling", schema=APPLET_PROPOSE_SCHEMA, handler=applet_propose_tool,
