@@ -28,6 +28,7 @@ import re
 import shutil
 import struct
 import threading
+from .carry import carried
 import time
 from collections import deque
 from pathlib import Path
@@ -56,11 +57,11 @@ MIN_LINE = 16    # one line of a multi-line value (PEM body): long enough to be 
 TOTP_DIGITS = (6, 7, 8)
 TOTP_ALGOS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
 
-_lock = threading.Lock()
-_registry: Dict[str, Dict[str, Dict[str, Any]]] = {}   # thread -> name -> {kind, path, agent_path, value, at}
-_offers: Dict[str, Dict[str, Any]] = {}  # line (message id) -> {thread, name, kind, value, to, at}: offered, not revealed yet
-_seen: set = set()
-_seen_order: deque = deque()
+_lock = carried(__file__, "vault._lock", lambda: threading.Lock())
+_registry: Dict[str, Dict[str, Dict[str, Any]]] = carried(__file__, "vault._registry", lambda: {})   # thread -> name -> {kind, path, agent_path, value, at}
+_offers: Dict[str, Dict[str, Any]] = carried(__file__, "vault._offers", lambda: {})  # line (message id) -> {thread, name, kind, value, to, at}: offered, not revealed yet
+_seen: set = carried(__file__, "vault._seen", lambda: set())
+_seen_order: deque = carried(__file__, "vault._seen_order", lambda: deque())
 
 
 class SecretError(Exception):

@@ -126,6 +126,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import MessageDeduplicator
 
 from .activity import aux_activity, call_activity
+from .carry import carried
 from .flowhost import FlowError, FlowHost, FlowSpace, HubAnswer  # noqa: F401 (FlowSpace: tests read it from here)
 from .flowrunner import FLOW_TIMER_S, FLOW_WAKE_MIN_S, FlowGateway, FlowRunner  # noqa: F401
 from .flowswitch import SwitchError, parse_link
@@ -179,6 +180,9 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     DOC_ERRORS,
     doc_refused,
     build_document_write,
+    doc_by_upload,
+    doc_upload_frame,
+    DOC_UPLOAD_MIME,
     build_document_read,
     document_result,
     SKILL_ERRORS,
@@ -327,7 +331,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.137"
+VERSION = "0.3.138"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -511,11 +515,11 @@ def is_s3_url(url: Any) -> bool:
 
 
 # Live adapters (one per profile in a multiplexed gateway): the tool finds the one serving its thread.
-_ADAPTERS: "weakref.WeakSet[BrieflingAdapter]" = weakref.WeakSet()
+_ADAPTERS: "weakref.WeakSet[BrieflingAdapter]" = carried(__file__, "_ADAPTERS", lambda: weakref.WeakSet())
 # thread -> space, per agent identity (client_id), shared by every adapter instance of that agent: Hermes builds a
 # FRESH adapter on each reconnect retry while the agent's sessions keep running, so a per-instance map would forget
 # every thread until its next deliver (the tools then answered « not connected for this conversation »).
-_THREAD_SPACES: Dict[str, Dict[str, str]] = {}
+_THREAD_SPACES: Dict[str, Dict[str, str]] = carried(__file__, "_THREAD_SPACES", lambda: {})
 
 
 def _profile_key(name: Any) -> Optional[str]:
@@ -557,8 +561,8 @@ _TOKEN_FIELDS = (("input", "input_tokens"), ("output", "output_tokens"), ("cache
                  ("cacheWrite", "cache_write_tokens"), ("reasoning", "reasoning_tokens"))
 # MoA advisor/aggregator usage is already folded into the main call (Hermes agent/aux_accounting._EXCLUDED_TASKS).
 _AUX_EXCLUDED = frozenset({"moa_reference", "moa_aggregator"})
-_usage_lock = threading.Lock()
-_usage: Dict[str, Dict[str, Any]] = {}  # thread -> spend since its last turn.ended
+_usage_lock = carried(__file__, "_usage_lock", lambda: threading.Lock())
+_usage: Dict[str, Dict[str, Any]] = carried(__file__, "_usage", lambda: {})  # thread -> spend since its last turn.ended
 
 
 def merge_cost_status(a: str, b: str) -> str:
@@ -651,8 +655,8 @@ def _record_usage(model: Any, usage: Any, provider: Any, base_url: Any, activity
 
 
 # -- model calls of the running turn (status.steps, shown as « N steps » in the working line) -------------------
-_steps_lock = threading.Lock()
-_steps: Dict[str, int] = {}  # thread -> model calls since its turn started (sub-agents included)
+_steps_lock = carried(__file__, "_steps_lock", lambda: threading.Lock())
+_steps: Dict[str, int] = carried(__file__, "_steps", lambda: {})  # thread -> model calls since its turn started (sub-agents included)
 
 
 def steps_of(thread: str) -> int:
@@ -695,8 +699,8 @@ def on_post_auxiliary_call(**kw: Any) -> None:
 # -- tools called during the turn (turn.ended.acted) ----------------------------------------------
 # ``pre_tool_call`` fires in the agent's threads (sub-agents included, same context vars): a stopped turn reports
 # whether the agent had already acted, since what a tool did stays done. Observer only: returns nothing, never raises.
-_acted_lock = threading.Lock()
-_acted: set = set()  # threads with at least one tool call since their turn started
+_acted_lock = carried(__file__, "_acted_lock", lambda: threading.Lock())
+_acted: set = carried(__file__, "_acted", lambda: set())  # threads with at least one tool call since their turn started
 
 
 # -- live thumbnail of the agent's browser (browserthumb.py) --------------------------------------------------------
@@ -711,9 +715,9 @@ def _send_thumb(thread: str, adapter: "BrieflingAdapter", image: bytes) -> None:
 
 
 # Playwright scripts run from the terminal (pwthumb.py): one poller per running terminal-like call, by tool_call_id.
-_pw_lock = threading.Lock()
-_pw_installed: set = set()
-_pw_pollers: Dict[str, "pwthumb.Poller"] = {}
+_pw_lock = carried(__file__, "_pw_lock", lambda: threading.Lock())
+_pw_installed: set = carried(__file__, "_pw_installed", lambda: set())
+_pw_pollers: Dict[str, "pwthumb.Poller"] = carried(__file__, "_pw_pollers", lambda: {})
 
 
 def _pw_env(task_id: str):
@@ -790,7 +794,7 @@ def on_pre_tool_call(tool_name: str = "", tool_call_id: str = "", task_id: str =
 # -- project mounted in the session's sandbox (projects.py) --------------------------------------------------------
 # ``pre_llm_call`` runs at every turn before the model's first call, so before any tool can create the sandbox. The
 # project comes from the thread's space as the hub sent it, never from a tool or a message.
-_unmounted_warned: set = set()
+_unmounted_warned: set = carried(__file__, "_unmounted_warned", lambda: set())
 
 
 def on_pre_llm_call(task_id: str = "", session_id: str = "", turn_id: str = "", parent_session_id: str = "",
@@ -822,8 +826,8 @@ def on_pre_llm_call(task_id: str = "", session_id: str = "", turn_id: str = "", 
 # background process, a /goal continuation) gets neither, and a message steered into a running run gets both at once
 # while the run goes on. pre_llm_call/post_llm_call fire once around EVERY run, so they keep the hub turn open for as
 # long as the agent works: else the thread shows "quiet" and the hub refuses its turn-only frames (no_turn).
-_runs_lock = threading.Lock()
-_runs: Dict[str, Dict[str, str]] = {}  # thread -> {session: turn id} of top-level agent runs in progress
+_runs_lock = carried(__file__, "_runs_lock", lambda: threading.Lock())
+_runs: Dict[str, Dict[str, str]] = carried(__file__, "_runs", lambda: {})  # thread -> {session: turn id} of top-level agent runs in progress
 
 
 def _on_loop(adapter: "BrieflingAdapter", make, wait: float = 5.0) -> None:
@@ -2256,12 +2260,16 @@ class BrieflingAdapter(BasePlatformAdapter):
         return skill_result(frame, res)
 
     async def document(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
-        """doc.write / doc.read: the agent's documents in its conversation (the hub checks turn, space, format, size)."""
+        """doc.write / doc.read: the agent's documents in its conversation (the hub checks turn, space, format, size).
+        A text past one WebSocket frame goes by upload first (doc_by_upload), masked like a frame (vault)."""
         try:
+            if doc_by_upload(frame):
+                data = vault.redact(frame["text"]).encode("utf-8", "surrogatepass")
+                frame = doc_upload_frame(frame, await self._upload_bytes(thread, data, "document.txt", DOC_UPLOAD_MIME))
             res = await self._request({**frame, "thread": thread}, timeout=30)
         except HubRefused as e:
             return doc_refused(e.code, e.detail)
-        except (ConnectionError, asyncio.TimeoutError):
+        except (ConnectionError, asyncio.TimeoutError, aiohttp.ClientError):
             return dict(HUB_UNREACHABLE)
         return document_result(frame, res)
 
@@ -3267,7 +3275,7 @@ def preview_share_tool(args: Dict[str, Any], task_id: Optional[str] = None, **_:
     return _on_adapter("preview_share", thread, lambda a: a.preview_share(thread, port, label, task_id, env, ctx))
 
 
-_VOICE_START_LOCK = threading.Lock()  # two « Voice » taps at once start one daemon
+_VOICE_START_LOCK = carried(__file__, "_VOICE_START_LOCK", lambda: threading.Lock())  # two « Voice » taps at once start one daemon
 
 
 def voice_open_tool(args: Dict[str, Any], task_id: Optional[str] = None, **_: Any) -> str:
