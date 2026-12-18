@@ -172,6 +172,7 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     build_agent_card,
     agent_card_result,
     SKILL_READ_SCHEMA,
+    SKILL_SEARCH_SCHEMA,
     SKILL_PROPOSE_SCHEMA,
     DOCUMENT_WRITE_SCHEMA,
     DOCUMENT_READ_SCHEMA,
@@ -182,6 +183,7 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     document_result,
     SKILL_ERRORS,
     build_skill_read,
+    build_skill_search,
     build_skill_propose,
     skill_result,
     AGENT_CARD_ERRORS,
@@ -325,7 +327,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.136"
+VERSION = "0.3.137"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -3006,6 +3008,11 @@ def skill_read_tool(args: Dict[str, Any], **_: Any) -> str:
     return _skill_tool("skill_read", build_skill_read, args)
 
 
+def skill_search_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: skill.read with `q`, waits for skill.result."""
+    return _skill_tool("skill_search", build_skill_search, args)
+
+
 def skill_propose_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: skill.propose, waits for skill.proposed."""
     return _skill_tool("skill_propose", build_skill_propose, args)
@@ -3947,7 +3954,7 @@ def register(ctx) -> None:
                                 (HISTORY_SEARCH_SCHEMA, history_search_tool)):
             _register_tool(ctx, name=schema["name"], toolset="briefling", schema=schema, handler=handler,
                               description=schema["description"], emoji="🔎")
-        for schema, handler in ((SKILL_READ_SCHEMA, skill_read_tool), (SKILL_PROPOSE_SCHEMA, skill_propose_tool)):
+        for schema, handler in ((SKILL_READ_SCHEMA, skill_read_tool), (SKILL_SEARCH_SCHEMA, skill_search_tool), (SKILL_PROPOSE_SCHEMA, skill_propose_tool)):
             _register_tool(ctx, name=schema["name"], toolset="briefling", schema=schema, handler=handler,
                               description=schema["description"], emoji="📘")
         for schema, handler in ((DOCUMENT_WRITE_SCHEMA, document_write_tool), (DOCUMENT_READ_SCHEMA, document_read_tool)):
