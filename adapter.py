@@ -215,6 +215,10 @@ from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read
     EXCHANGE_READ_SCHEMA,
     EXCHANGE_SUMMARY_SCHEMA,
     build_exchange_summary,
+    LEAD_SORT_DONE,
+    LEAD_SORT_ERRORS,
+    LEAD_SORT_SCHEMA,
+    build_lead_sort,
     MAIL_ERRORS,
     build_mail_import,
     RADAR_PROFILE_SCHEMA,
@@ -331,7 +335,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.139"
+VERSION = "0.3.140"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -1964,6 +1968,17 @@ class BrieflingAdapter(BasePlatformAdapter):
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
         return {"ok": True, "detail": "Summary recorded. Go on with the next exchange of the run; post nothing."}
+
+    async def lead_sort(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """leadsort.verdicts: merges and drops of the sort pass of the leads, applied at once by the hub."""
+        try:
+            await self._request({**frame, "thread": thread})
+        except HubRefused as e:
+            detail = LEAD_SORT_ERRORS.get(e.code, e.code)
+            return {"ok": False, "error": e.code, "detail": f"{detail} Ids: {e.detail}" if e.code == "not_found" and e.detail else detail}
+        except (ConnectionError, asyncio.TimeoutError):
+            return dict(HUB_UNREACHABLE)
+        return {"ok": True, "detail": LEAD_SORT_DONE}
 
     async def radar_profile(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
         """radar.profile: the profile deduced in the hidden Radar profile pass (an admin validates it)."""
@@ -3698,6 +3713,18 @@ def exchange_summary_tool(args: Dict[str, Any], **_: Any) -> str:
     return _on_adapter("exchange_summary", thread, lambda a: a.exchange_summary(thread, frame))
 
 
+def lead_sort_tool(args: Dict[str, Any], **_: Any) -> str:
+    """Tool handler: leadsort.verdicts (hidden sort pass of the leads only)."""
+    from tools.registry import tool_error
+    thread, err = _session_thread("lead_sort")
+    if err:
+        return tool_error(err)
+    frame, ferr = build_lead_sort(args)
+    if ferr:
+        return _bad_args("lead_sort", ferr)
+    return _on_adapter("lead_sort", thread, lambda a: a.lead_sort(thread, frame))
+
+
 def radar_profile_tool(args: Dict[str, Any], **_: Any) -> str:
     """Tool handler: radar.profile (hidden profile pass only; the hub checks the pass and the turn)."""
     from tools.registry import tool_error
@@ -3717,7 +3744,7 @@ _PASS_HANDLERS = {
     "memory_tag_merge": (MEMORY_TAG_MERGE_SCHEMA, memory_tag_merge_tool),
     "memory_tag_threads": (MEMORY_TAG_THREADS_SCHEMA, memory_tag_threads_tool),
     "exchange_read": (EXCHANGE_READ_SCHEMA, exchange_read_tool), "exchange_summary": (EXCHANGE_SUMMARY_SCHEMA, exchange_summary_tool),
-    "topic_title": (TOPIC_TITLE_SCHEMA, topic_title_tool),
+    "topic_title": (TOPIC_TITLE_SCHEMA, topic_title_tool), "lead_sort": (LEAD_SORT_SCHEMA, lead_sort_tool),
 }
 assert tuple(_PASS_HANDLERS) == PASS_KINDS
 PASS_SCHEMAS = [s for s, _ in _PASS_HANDLERS.values()]
