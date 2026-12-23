@@ -142,7 +142,7 @@ from . import approvals as apv
 from . import voicekit as vk
 from . import resume as rs
 from .tooldefs import (  # noqa: F401 (re-exported: tests and the flow code read them from here)
-    build_turn_outcome, build_propose_thread, build_propose_issue, build_space_about, build_topic_title, build_action,
+    build_turn_outcome, build_propose_thread, build_propose_issue, build_space_about, about_result, build_topic_title, build_action,
     build_pushed_commits, build_memory_search, build_memory_read, build_memory_propose,
     BOARD_REF, BOARD_STATUS_SCHEMA, BOARD_COMMENT_SCHEMA, BOARD_MOVE_SCHEMA, BOARD_SET_SCHEMA, BOARD_LABEL_SCHEMA,
     FLOW_SWITCH_SCHEMA, FLOW_PREAMBLE, SCHEMA_NOTE, schema_hint, with_schema,
@@ -335,7 +335,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL = "briefling.v2"
 # Release of this plugin (= `version` in plugin.yaml, both set by the publish script), reported to the hub at every
 # connection so admins see which agents run an outdated plugin. Not part of the protocol version.
-VERSION = "0.3.140"
+VERSION = "0.3.141"
 PROTOCOL_VERSION = 2  # `v` of every frame: the hub refuses any other version
 SCOPE = "briefling/instance"
 MAX_TEXT = 32_000
@@ -2058,8 +2058,7 @@ class BrieflingAdapter(BasePlatformAdapter):
             return {"ok": False, "error": e.code, "detail": ABOUT_ERRORS.get(e.code, e.code)}
         except (ConnectionError, asyncio.TimeoutError):
             return dict(HUB_UNREACHABLE)
-        return {"ok": True, "card": ack.get("msg_id"),
-                "detail": CARD_SHOWN["propose_space_about"]}
+        return about_result(ack)
 
     async def propose_action(self, thread: str, frame: Dict[str, Any]) -> Dict[str, Any]:
         """action.propose: a « Add this action? » card (frame from build_propose_action). Never saved by the agent: an admin approves."""
